@@ -169,6 +169,9 @@ yosys_pass(printattrs
 yosys_pass(sta
 	sta.cc
 )
+yosys_pass(hierarchy_timing
+	hierarchy_timing.cc
+)
 yosys_pass(clean_zerowidth
 	clean_zerowidth.cc
 )

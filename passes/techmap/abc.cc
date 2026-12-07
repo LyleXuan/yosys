@@ -48,6 +48,7 @@
 #include <cctype>
 #include <cerrno>
 #include <sstream>
+#include <fstream>
 #include <climits>
 #include <memory>
 #include <vector>
@@ -115,6 +116,9 @@ struct gate_t
 	bool bit_is_1;
 	RTLIL::State init;
 	std::string bit_str;
+	// Timing annotation from hierarchy_timing pass (picoseconds, -1 = unset).
+	int arrival_ps = -1;
+	int required_ps = -1;
 };
 
 struct AbcConfig
@@ -139,6 +143,10 @@ struct AbcConfig
 	bool markgroups = false;
 	pool<std::string> enabled_gates;
 	bool cmos_cost = false;
+	// When true, read abc_max_arrival_ps / abc_arrival_ps / abc_required_ps
+	// attributes (written by hierarchy_timing) and use them to tighten per-module
+	// ABC delay budgets and inject per-PI arrival / per-PO required time constraints.
+	bool use_timing_attrs = false;
 
 	bool is_yosys_abc() const {
 #ifdef ABCEXTERNAL
@@ -1092,12 +1100,28 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 	else
 		run_abc.abc_script += ABC_COMMAND_DFL;
 
-	if (config.script_file.empty() && !config.delay_target.empty())
+	// Hierarchy-aware delay target. abc_min_required_ps (from hierarchy_timing)
+	// is an absolute required time at the most urgent PO of this module, in the
+	// same picosecond units as -D. Input arrivals are passed separately, so this
+	// does not subtract them again.
+	std::string effective_delay_target = config.delay_target;
+	if (config.use_timing_attrs && module->has_attribute(ID::abc_min_required_ps)
+			&& !config.delay_target.empty() && config.delay_target.rfind("-D ", 0) == 0) {
+		int min_req = std::atoi(module->get_string_attribute(ID::abc_min_required_ps).c_str());
+		int period_ps = std::atoi(config.delay_target.c_str() + 3);
+		if (min_req > 0 && period_ps > 0 && min_req < period_ps) {
+			effective_delay_target = "-D " + std::to_string(min_req);
+			log("abc: module %s hierarchy timing: tightening -D from %d ps to %d ps "
+				"(earliest output required time)\n", module, period_ps, min_req);
+		}
+	}
+
+	if (config.script_file.empty() && !effective_delay_target.empty())
 		for (size_t pos = run_abc.abc_script.find("dretime;"); pos != std::string::npos; pos = run_abc.abc_script.find("dretime;", pos+1))
 			run_abc.abc_script = run_abc.abc_script.substr(0, pos) + "dretime; retime -o {D};" + run_abc.abc_script.substr(pos+8);
 
 	for (size_t pos = run_abc.abc_script.find("{D}"); pos != std::string::npos; pos = run_abc.abc_script.find("{D}", pos))
-		run_abc.abc_script = run_abc.abc_script.substr(0, pos) + config.delay_target + run_abc.abc_script.substr(pos+3);
+		run_abc.abc_script = run_abc.abc_script.substr(0, pos) + effective_delay_target + run_abc.abc_script.substr(pos+3);
 
 	if (config.abc_dress)
 		run_abc.abc_script += stringf("; dress \"%s/input.blif\"", run_abc.per_run_tempdir_name);
@@ -1172,6 +1196,35 @@ void AbcModuleState::prepare_module(RTLIL::Design *design, RTLIL::Module *module
 		mark_port(assign_map, srst_sig);
 
 	handle_loops(assign_map, module);
+
+	// Copy hierarchy_timing annotations onto the signals ABC will treat as
+	// primary inputs (arrival) and primary outputs (required). Attributes live
+	// on wires as one integer per bit, in picoseconds.
+	if (config.use_timing_attrs) {
+		auto apply_bit = [&](SigBit bit, gate_t &g) {
+			if (!bit.wire)
+				return;
+			if (bit.wire->has_attribute(ID::abc_arrival_ps)) {
+				auto v = bit.wire->get_intvec_attribute(ID::abc_arrival_ps);
+				if (bit.offset >= 0 && bit.offset < GetSize(v) && v[bit.offset] > g.arrival_ps)
+					g.arrival_ps = v[bit.offset];
+			}
+			if (bit.wire->has_attribute(ID::abc_required_ps)) {
+				auto v = bit.wire->get_intvec_attribute(ID::abc_required_ps);
+				if (bit.offset >= 0 && bit.offset < GetSize(v) && v[bit.offset] >= 0) {
+					if (g.required_ps < 0 || v[bit.offset] < g.required_ps)
+						g.required_ps = v[bit.offset];
+				}
+			}
+		};
+		for (auto &it : signal_map) {
+			gate_t &g = run_abc.signal_list[it.second];
+			apply_bit(it.first, g);
+			SigBit canon = assign_map(it.first);
+			if (canon != it.first)
+				apply_bit(canon, g);
+		}
+	}
 }
 
 #if defined(REUSE_YOSYS_ABC_PROCESSES)
@@ -1345,6 +1398,80 @@ void RunAbcState::run(ConcurrentStack<AbcProcess> &)
 
 	fprintf(f, ".end\n");
 	fclose(f);
+
+	// Per-PI arrival / per-PO required constraints for &nf. ABC's new constraint
+	// format (read_constr -n) is in the same picosecond units as liberty delays
+	// after read_lib/read_scl scales time_unit to 1ps. Names are the BLIF
+	// ys__n* pins. Unlisted inputs default to arrival 0 (register outputs and
+	// unconstrained ports).
+	if (config.use_timing_attrs) {
+		bool any = false;
+		for (auto &si : signal_list) {
+			if (!si.is_port)
+				continue;
+			if (si.type == G(NONE) && si.arrival_ps > 0)
+				any = true;
+			if (si.type != G(NONE) && si.required_ps > 0)
+				any = true;
+		}
+		if (any) {
+			std::string constr_path = per_run_tempdir_name + "/timing.constr";
+			FILE *cf = fopen(constr_path.c_str(), "wt");
+			if (cf == nullptr) {
+				logs.log("Opening %s for writing failed: %s\n", constr_path, strerror(errno));
+				err = true;
+				return;
+			}
+			fprintf(cf, ".default_input_arrival 0\n");
+			int n_arr = 0, n_req = 0;
+			for (auto &si : signal_list) {
+				if (!si.is_port || si.type != G(NONE))
+					continue;
+				if (si.arrival_ps > 0) {
+					fprintf(cf, ".input_arrival ys__n%d %d\n", si.id, si.arrival_ps);
+					n_arr++;
+				}
+			}
+			for (auto &si : signal_list) {
+				if (!si.is_port || si.type == G(NONE))
+					continue;
+				if (si.required_ps > 0) {
+					fprintf(cf, ".output_required ys__n%d %d\n", si.id, si.required_ps);
+					n_req++;
+				}
+			}
+			fclose(cf);
+			logs.log("ABC timing constraints: %d input arrivals, %d output required times.\n", n_arr, n_req);
+
+			std::string script_path = per_run_tempdir_name + "/abc.script";
+			std::ifstream sin(script_path);
+			std::stringstream sbuf;
+			sbuf << sin.rdbuf();
+			sin.close();
+			std::string script = sbuf.str();
+			std::string cmd = stringf("read_constr -n \"%s\"\n", constr_path);
+			// Insert after the real `read_blif` command. Echo lines also
+			// contain that word (`echo + read_blif ...`), so only a line
+			// that begins with the command counts.
+			size_t insert_at = std::string::npos;
+			size_t pos = 0;
+			while ((pos = script.find("read_blif", pos)) != std::string::npos) {
+				bool at_line = pos == 0 || script[pos - 1] == '\n';
+				if (at_line) {
+					insert_at = script.find('\n', pos);
+					break;
+				}
+				pos += 9;
+			}
+			if (insert_at == std::string::npos)
+				script += "\n" + cmd;
+			else
+				script.insert(insert_at + 1, cmd);
+			std::ofstream sout(script_path);
+			sout << script;
+			sout.close();
+		}
+	}
 
 	logs.log("Extracted %d gates and %d wires to a netlist network with %d inputs and %d outputs.\n",
 			count_gates, GetSize(signal_list), count_input, count_output);
@@ -1788,6 +1915,19 @@ struct AbcPass : public Pass {
 		log("        this also replaces 'dretime' with 'dretime; retime -o {D}' in the\n");
 		log("        default scripts above.\n");
 		log("\n");
+		log("    -use_timing_attrs\n");
+		log("        consume arrival/required times written by 'hierarchy_timing'.\n");
+		log("        off by default, so an unmodified ASIC script is unchanged.\n");
+		log("\n");
+		log("        for each module, primary inputs that carry (* abc_arrival_ps *)\n");
+		log("        and primary outputs that carry (* abc_required_ps *) are passed\n");
+		log("        to ABC as 'read_constr -n' directives (.input_arrival /\n");
+		log("        .output_required, picoseconds). when -D is also given and the\n");
+		log("        module has (* abc_min_required_ps *) tighter than -D, that\n");
+		log("        module's delay target is lowered to the earliest output\n");
+		log("        required time. input arrivals are not subtracted from -D;\n");
+		log("        ABC adds them on top of the mapped logic delay.\n");
+		log("\n");
 		log("    -lut <width>\n");
 		log("        generate netlist using luts of (max) the specified width.\n");
 		log("\n");
@@ -1911,6 +2051,7 @@ struct AbcPass : public Pass {
 		config.cleanup = !design->scratchpad_get_bool("abc.nocleanup", false);
 		config.show_tempdir = design->scratchpad_get_bool("abc.showtmp", false);
 		config.markgroups = design->scratchpad_get_bool("abc.markgroups", false);
+		config.use_timing_attrs = design->scratchpad_get_bool("abc.use_timing_attrs", false);
 
 		if (config.cleanup)
 			config.global_tempdir_name = get_base_tmpdir() + "/";
@@ -1963,6 +2104,10 @@ struct AbcPass : public Pass {
 			}
 			if (arg == "-D" && argidx+1 < args.size()) {
 				config.delay_target = "-D " + args[++argidx];
+				continue;
+			}
+			if (arg == "-use_timing_attrs") {
+				config.use_timing_attrs = true;
 				continue;
 			}
 			if (arg == "-lut" && argidx+1 < args.size()) {
