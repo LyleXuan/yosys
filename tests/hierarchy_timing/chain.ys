@@ -1,0 +1,19 @@
+# Arrival times must move forward across kept hierarchy, and the shared
+# stage module must be annotated for abc -use_timing_attrs.
+read_verilog chain.v
+hierarchy -top top
+proc
+techmap
+opt_clean
+hierarchy_timing -top top -period 1000 -ps_per_level 100
+
+cd stage
+select -assert-any a:abc_arrival_ps
+cd ..
+
+# Early stages are required sooner than the period, so the top module
+# carries a tightened sink time.
+select -assert-any A:abc_min_required_ps
+
+# The flag is opt-in. Mapping with it must accept the annotations.
+abc -liberty ../abc_new/openroad/cm_test_cells.lib -D 5000 -use_timing_attrs
